@@ -1,0 +1,255 @@
+# Linux Docker Compose / Portainer standalone stack.
+# No external scripts or changes to the upstream application entrypoints.
+x-cloud-layout: &cloud-layout
+  CLOUD_MOUNT_NAME: "${CLOUD_MOUNT_NAME:-CloudDrive}"
+  CLOUD_BACKUP_DIR: "${CLOUD_BACKUP_DIR:-backup}"
+  BACKUP_ALIAS: "${BACKUP_ALIAS:-backup}"
+  RESTIC_REPO_DIR: "${RESTIC_REPO_DIR:-restic-repository}"
+  REQUIRE_EXISTING_REPO: "${REQUIRE_EXISTING_REPO:-true}"
+  RESTIC_GUARD_TIMEOUT: "${RESTIC_GUARD_TIMEOUT:-15}"
+
+services:
+  # One-shot setup. Exited (0) is expected.
+  # It reuses the Backrest image and needs mount privileges, but no network.
+  mount-init:
+    image: "${BACKREST_IMAGE:-garethgeorge/backrest:latest}"
+    restart: "no"
+    user: "0:0"
+    privileged: true
+    network_mode: none
+    environment:
+      <<: *cloud-layout
+    volumes:
+      - type: bind
+        source: "${DOCKER_DATA:?Set DOCKER_DATA}/clouddrive2/mount"
+        target: /setup
+        bind:
+          propagation: rshared
+          create_host_path: false
+      - restic_guard:/guard
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        fail() { echo "mount-init: $$*" >&2; exit 1; }
+        for cmd in awk grep timeout ls umount ln readlink chmod mv head mkdir cat; do
+          command -v "$$cmd" >/dev/null || fail "missing command: $$cmd"
+        done
+        # These must be individual, unambiguous path components, not paths.
+        for component in "$$CLOUD_MOUNT_NAME" "$$CLOUD_BACKUP_DIR" "$$BACKUP_ALIAS" "$$RESTIC_REPO_DIR"; do
+          case "$$component" in
+            ""|.|..|*[!A-Za-z0-9._-]*) fail "unsafe or empty directory component" ;;
+          esac
+        done
+        [ "$$CLOUD_MOUNT_NAME" != "$$BACKUP_ALIAS" ] || fail "alias and mount name must differ"
+        case "$$REQUIRE_EXISTING_REPO" in true|false) ;; *) fail "REQUIRE_EXISTING_REPO must be true or false" ;; esac
+        case "$$RESTIC_GUARD_TIMEOUT" in ""|0|*[!0-9]*) fail "invalid guard timeout" ;; esac
+        mountpath="/setup/$$CLOUD_MOUNT_NAME"
+        aliaspath="/setup/$$BACKUP_ALIAS"
+        aliastarget="$$CLOUD_MOUNT_NAME/$$CLOUD_BACKUP_DIR"
+
+        # Only attempt a normal unmount for an unambiguously disconnected CloudFS.
+        # Never force-unmount a live, unknown, busy or merely slow filesystem.
+        count=$$(awk -v p="$$mountpath" '$$5==p {n++} END {print n+0}' /proc/self/mountinfo)
+        [ "$$count" -le 1 ] || fail "multiple mounts at CloudDrive path"
+        if [ "$$count" -eq 1 ]; then
+          awk -v p="$$mountpath" '$$5==p {for(i=7;i<=NF-2;i++) if($$i=="-" && $$(i+1)=="fuse" && $$(i+2)=="CloudFS") ok=1} END {exit !ok}' /proc/self/mountinfo ||
+            fail "unexpected filesystem at CloudDrive path"
+          if output=$$(LC_ALL=C timeout 15 ls -ld "$$mountpath" 2>&1); then
+            echo "mount-init: existing CloudFS accessible; leaving mounted"
+          else
+            case "$$output" in
+              *"Transport endpoint is not connected"*)
+                echo "mount-init: stale CloudFS; attempting normal unmount"
+                timeout 30 umount "$$mountpath" || fail "normal unmount failed; inspect manually"
+                if awk -v p="$$mountpath" '$$5==p {found=1} END {exit !found}' /proc/self/mountinfo; then
+                  fail "CloudDrive path still mounted after unmount"
+                fi
+                ;;
+              *) fail "CloudFS check failed: $$output" ;;
+            esac
+          fi
+        fi
+
+        # If FUSE is absent, reject a local fallback directory.
+        # Never remove or overwrite existing data.
+        if ! awk -v p="$$mountpath" '$$5==p {found=1} END {exit !found}' /proc/self/mountinfo; then
+          [ ! -L "$$mountpath" ] || fail "unexpected mount path symlink"
+          mkdir -p "$$mountpath"
+          if [ -e "$$mountpath/$$CLOUD_BACKUP_DIR" ] || [ -L "$$mountpath/$$CLOUD_BACKUP_DIR" ]; then
+            fail "local fallback directory exists; inspect manually"
+          fi
+        fi
+        # Keep the Restic repository URI independent of the FUSE mount path.
+        if [ -L "$$aliaspath" ]; then
+          [ "$$(readlink "$$aliaspath")" = "$$aliastarget" ] || fail "backup alias has unexpected target"
+        elif [ -e "$$aliaspath" ]; then
+          fail "backup alias exists and is not a symlink"
+        else
+          ln -s "$$aliastarget" "$$aliaspath"
+        fi
+
+        # Generate a Restic guard into a Compose-managed named volume.
+        umask 022
+        cat > /guard/restic-guard.new <<'GUARD'
+        #!/bin/sh
+        set -eu
+        verify_mount() {
+          mountpath="/userdata/backup_destination/$$CLOUD_MOUNT_NAME"
+          aliaspath="/userdata/backup_destination/$$BACKUP_ALIAS"
+          if ! awk -v p="$$mountpath" '
+            $$5==p {
+              n++
+              split($$6,m,",")
+              for(i=7;i<=NF-2;i++)
+                if($$i=="-" && $$(i+1)=="fuse" && $$(i+2)=="CloudFS" && m[1]=="rw") ok++
+            }
+            END {exit !(n==1 && ok==1)}
+          ' /proc/self/mountinfo; then
+            echo "restic-guard: expected writable CloudFS mount missing" >&2
+            return 1
+          fi
+          if [ "$$(readlink "$$aliaspath")" != "$$CLOUD_MOUNT_NAME/$$CLOUD_BACKUP_DIR" ]; then
+            echo "restic-guard: unexpected backup alias" >&2
+            return 1
+          fi
+          case "$$REQUIRE_EXISTING_REPO" in
+            true)
+              # Existing repository mode: require a readable, nonempty Restic config.
+              if ! timeout "$$RESTIC_GUARD_TIMEOUT" sh -c 'test -s "$$1" && head -c 1 "$$1" >/dev/null' sh "$$aliaspath/$$RESTIC_REPO_DIR/config"; then
+                echo "restic-guard: existing repository config unreadable" >&2
+                return 1
+              fi
+              ;;
+            false)
+              # Bootstrap mode: permit initialization only after the cloud backup
+              # directory is present and accessible on the verified CloudFS mount.
+              if ! timeout "$$RESTIC_GUARD_TIMEOUT" sh -c 'test -d "$$1" && ls -ld "$$1" >/dev/null' sh "$$aliaspath/"; then
+                echo "restic-guard: cloud backup directory unavailable" >&2
+                return 1
+              fi
+              ;;
+            *) echo "restic-guard: invalid REQUIRE_EXISTING_REPO" >&2; return 1 ;;
+          esac
+        }
+        case "$${1:-}" in
+          version|--version|-V|help|--help|-h) exec /bin/restic "$$@" ;;
+          --verify-mount) verify_mount; exit $$? ;;
+        esac
+        verify_mount || exit 1
+        exec /bin/restic "$$@"
+        GUARD
+        chmod 0755 /guard/restic-guard.new
+        mv -f /guard/restic-guard.new /guard/restic-guard
+        echo "mount-init: alias and Restic guard ready"
+
+  clouddrive2:
+    image: "${CLOUDDRIVE_IMAGE:-cloudnas/clouddrive2:latest}"
+    restart: unless-stopped
+    stop_grace_period: "${CLOUDDRIVE_STOP_GRACE:-2m}"
+    privileged: true
+    devices:
+      - /dev/fuse:/dev/fuse
+    environment:
+      <<: *cloud-layout
+      FuseUID: "${FUSE_UID:-0}"
+      FuseGID: "${FUSE_GID:-0}"
+      TZ: "${TZ:-Etc/UTC}"
+      CLOUDDRIVE_HOME: /Config
+    volumes:
+      - type: bind
+        source: "${DOCKER_DATA:?Set DOCKER_DATA}/clouddrive2/mount"
+        target: /CloudNAS
+        bind:
+          propagation: rshared
+          create_host_path: false
+      - type: bind
+        source: "${DOCKER_DATA:?Set DOCKER_DATA}/clouddrive2/config"
+        target: /Config
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${CACHE_DATA:?Set CACHE_DATA}/clouddrive2/temp"
+        target: /cache/temp
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${CACHE_DATA:?Set CACHE_DATA}/clouddrive2/file_buffer_cache"
+        target: /cache/file_buffer_cache
+        bind:
+          create_host_path: false
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${CLOUDDRIVE_PORT:-19798}:19798"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          p="/CloudNAS/$$CLOUD_MOUNT_NAME"
+          awk -v p="$$p" '$$5==p {n++; split($$6,m,","); for(i=7;i<=NF-2;i++) if($$i=="-" && $$(i+1)=="fuse" && $$(i+2)=="CloudFS" && m[1]=="rw") ok++} END {exit !(n==1 && ok==1)}' /proc/self/mountinfo &&
+          case "$$REQUIRE_EXISTING_REPO" in
+            true) test -s "$$p/$$CLOUD_BACKUP_DIR/$$RESTIC_REPO_DIR/config" && head -c 1 "$$p/$$CLOUD_BACKUP_DIR/$$RESTIC_REPO_DIR/config" >/dev/null ;;
+            false) test -d "$$p/$$CLOUD_BACKUP_DIR" && ls -ld "$$p/$$CLOUD_BACKUP_DIR" >/dev/null ;;
+            *) exit 1 ;;
+          esac
+      interval: 15s
+      timeout: 10s
+      retries: 16
+      start_period: 45s
+    depends_on:
+      mount-init:
+        condition: service_completed_successfully
+
+  backrest:
+    image: "${BACKREST_IMAGE:-garethgeorge/backrest:latest}"
+    restart: unless-stopped
+    stop_grace_period: "${BACKREST_STOP_GRACE:-2m}"
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${BACKREST_PORT:-9898}:9898"
+    environment:
+      <<: *cloud-layout
+      TZ: "${TZ:-Etc/UTC}"
+      BACKREST_UID: "${BACKREST_UID:-0}"
+      BACKREST_GID: "${BACKREST_GID:-0}"
+      RESTIC_PACK_SIZE: "${RESTIC_PACK_SIZE:-128}"
+      GOGC: "${GOGC:-20}"
+      RESTIC_LIMIT_UPLOAD: "${RESTIC_LIMIT_UPLOAD:-5120}"
+      BACKREST_RESTIC_COMMAND: /guard/restic-guard
+    volumes:
+      - type: bind
+        source: "${DOCKER_DATA:?Set DOCKER_DATA}/backrest/config"
+        target: /config
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${DOCKER_DATA:?Set DOCKER_DATA}/backrest/data"
+        target: /data
+        bind:
+          create_host_path: false
+      # Bind a stable parent. Do not bind the dynamic FUSE mount directly.
+      # No recursive RO assumption (Linux kernel behavior differs).
+      - type: bind
+        source: "${DOCKER_DATA:?Set DOCKER_DATA}/clouddrive2/mount"
+        target: /userdata/backup_destination
+        bind:
+          propagation: rslave
+          create_host_path: false
+      - type: bind
+        source: "${SOURCE_DATA:?Set SOURCE_DATA}"
+        target: "${SOURCE_CONTAINER_PATH:-/userdata/source}"
+        read_only: true
+        bind:
+          create_host_path: false
+      - restic_guard:/guard:ro
+    healthcheck:
+      test: ["CMD", "/guard/restic-guard", "--verify-mount"]
+      interval: 15s
+      timeout: 25s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      mount-init:
+        condition: service_completed_successfully
+      clouddrive2:
+        condition: service_healthy
+
+volumes:
+  restic_guard:
