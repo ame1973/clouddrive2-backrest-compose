@@ -1,5 +1,7 @@
 # CloudDrive2 + Backrest Compose
 
+**English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
+
 A reusable Docker Compose stack for running [CloudDrive2](https://www.clouddrive2.com/) as a FUSE-backed cloud storage gateway and [Backrest](https://github.com/garethgeorge/backrest) as a Restic backup orchestrator on a Linux NAS or server.
 
 The design addresses a common operational failure: stopping CloudDrive2 while a shared FUSE mount remains behind can cause Docker to fail at the next stack deployment.
