@@ -1,5 +1,7 @@
 # CloudDrive2 + Backrest Compose
 
+[![Compose checks](https://github.com/ame1973/clouddrive2-backrest-compose/actions/workflows/ci.yml/badge.svg)](https://github.com/ame1973/clouddrive2-backrest-compose/actions/workflows/ci.yml)
+
 [English](README.md) | **简体中文** | [繁體中文](README.zh-TW.md)
 
 这套 Docker Compose 模板适用于 Linux NAS 或服务器。它使用 [CloudDrive2](https://www.clouddrive2.com/) 通过 FUSE 挂载云存储，并由 [Backrest](https://github.com/garethgeorge/backrest) 管理和调度 Restic 备份任务。
@@ -7,6 +9,13 @@
 停止 CloudDrive2 后，共享的 FUSE 挂载点有时会残留，导致 Docker 在下次部署时启动失败。这套模板旨在解决这一常见问题。
 
 > 本模板由社区独立维护，与 CloudDrive2 和 Backrest 官方项目无隶属关系。
+
+## 快速开始
+
+在 Linux 主机上确认满足[环境要求](#环境要求)。部署只需 [compose.yaml](compose.yaml) 和本地 `.env` 文件。
+
+- **新建仓库** — 复制 [.env.example](.env.example)，设置主机路径，按[首次部署](#首次部署)的步骤先启动 CloudDrive2，挂载云盘后再创建仓库。
+- **已有仓库** — 保持 `REQUIRE_EXISTING_REPO=true`，按[迁移指南](#迁移现有的-clouddrive2--backrest-部署)操作。
 
 ## 设计背景
 
@@ -51,9 +60,10 @@ flowchart TD
 
 ## 配置
 
+请以 `.env.example` 为模板，部署前编辑 `.env`。
+
 ```bash
-cp .env.example .env
-# 部署前请编辑 .env。
+test -e .env || cp .env.example .env
 ```
 
 | 变量 | 用途 |
@@ -79,6 +89,8 @@ cp .env.example .env
 初始化服务会在挂载目录中创建名为 `backup` 的符号链接，指向 `CloudDrive/backup`。请勿手动创建该链接或更改其目标。
 
 挂载目录和所有配置的绑定挂载源都必须事先存在。`create_host_path: false` 可防止 Docker 自动创建空的数据目录。迁移现有部署时，请保留或迁移应用配置、Backrest 数据、缓存和备份源的路径映射。示例使用 `clouddrive2/temp` 和 `clouddrive2/file_buffer_cache` 作为缓存子目录，请根据现有目录结构调整。
+
+云端备份目录和仓库需使用真实目录，`config` 需为普通文件。两个服务都会拒绝这些位置的符号链接，并检查挂载点和文件系统的读写标志。初始化服务仍会自动创建 `BACKUP_ALIAS` 符号链接。
 
 ## 首次部署
 
@@ -206,9 +218,9 @@ docker compose restart backrest
 
 ```bash
 python3 -m pip install PyYAML
-python3 test_config.py
-cp .env.example .env
-docker compose config --quiet
+python3 test_config.py -v
+docker compose --env-file .env.example config --quiet
+REQUIRE_EXISTING_REPO=false docker compose --env-file .env.example config --quiet
 ```
 
 测试涵盖 YAML 解析、环境变量覆盖情况、Shell 语法和模拟的 mountinfo 场景，包括挂载点缺失、错误、重复或只读，别名无效，以及仓库首次初始化模式。测试不会实际挂载 FUSE 或访问真实仓库。

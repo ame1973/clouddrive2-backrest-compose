@@ -1,5 +1,7 @@
 # CloudDrive2 + Backrest Compose
 
+[![Compose checks](https://github.com/ame1973/clouddrive2-backrest-compose/actions/workflows/ci.yml/badge.svg)](https://github.com/ame1973/clouddrive2-backrest-compose/actions/workflows/ci.yml)
+
 **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 A reusable Docker Compose stack for running [CloudDrive2](https://www.clouddrive2.com/) as a FUSE-backed cloud storage gateway and [Backrest](https://github.com/garethgeorge/backrest) as a Restic backup orchestrator on a Linux NAS or server.
@@ -7,6 +9,13 @@ A reusable Docker Compose stack for running [CloudDrive2](https://www.clouddrive
 The design addresses a common operational failure: stopping CloudDrive2 while a shared FUSE mount remains behind can cause Docker to fail at the next stack deployment.
 
 > This is an independent community deployment template, not an official CloudDrive2 or Backrest project.
+
+## Quick start
+
+On a Linux host with Docker Compose, check the [prerequisites](#prerequisites). Deployment uses [compose.yaml](compose.yaml) and a local `.env` file.
+
+- **New repository** — Copy [.env.example](.env.example), set the host paths and follow [first-time deployment](#first-time-deployment). Start CloudDrive2 first so you can mount the cloud storage before creating the repository.
+- **Existing repository** — Keep `REQUIRE_EXISTING_REPO=true` and follow the [migration steps](#migrating-an-existing-clouddrive2--backrest-stack).
 
 ## Why this exists
 
@@ -51,9 +60,10 @@ The generic template intentionally does **not** depend on a read-only parent res
 
 ## Configuration
 
+Use `.env.example` as a starting point and edit `.env` before deploying.
+
 ```bash
-cp .env.example .env
-# Edit .env before deploying.
+test -e .env || cp .env.example .env
 ```
 
 | Variable | Purpose |
@@ -79,6 +89,8 @@ With example defaults, the Backrest repository URI is:
 The stable symlink in the mount directory points from `backup` to `CloudDrive/backup`. It is created by the initializer; do not create it manually or point it somewhere else.
 
 The mount directory and all configured bind sources must already exist; `create_host_path: false` prevents silently creating empty data directories. For an existing installation, preserve or migrate the application config, Backrest data, cache and source mapping. The example cache subdirectories are `clouddrive2/temp` and `clouddrive2/file_buffer_cache`; adapt these if your existing layout differs.
+
+Use real directories for the cloud backup folder and repository, and a regular file for `config`. Both services reject symlinks at these locations and check that the mount and filesystem are writable. The generated `BACKUP_ALIAS` symlink is expected.
 
 ## First-time deployment
 
@@ -206,9 +218,9 @@ Run the offline configuration tests on a Linux development machine:
 
 ```bash
 python3 -m pip install PyYAML
-python3 test_config.py
-cp .env.example .env
-docker compose config --quiet
+python3 test_config.py -v
+docker compose --env-file .env.example config --quiet
+REQUIRE_EXISTING_REPO=false docker compose --env-file .env.example config --quiet
 ```
 
 The tests cover YAML parsing, environment variable coverage, shell syntax, and synthetic mountinfo cases (missing, incorrect, duplicate or read-only mounts, invalid aliases and repository bootstrap mode). They do not perform FUSE mounts or touch a real repository.
