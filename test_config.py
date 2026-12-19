@@ -28,6 +28,65 @@ class Tests(unittest.TestCase):
         for script in (INIT, GUARD, HEALTH):
             subprocess.run(["sh", "-n"], input=script, text=True, check=True)
 
+    def test_mount_init(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            setup = root / "setup"
+            setup.mkdir()
+            guard = root / "guard"
+            guard.mkdir()
+            mountinfo = root / "mountinfo"
+            mountinfo.touch()
+            # Never invoke the system umount, even if a regression attempts it.
+            unmount = root / "umount"
+            unmount.write_text("#!/bin/sh\necho unexpected-unmount >&2\nexit 1\n")
+            unmount.chmod(0o755)
+            setup_script, delimiter, wrapper = INIT.partition("<<'GUARD'")
+            setup_script = setup_script.replace("/proc/self/mountinfo", str(mountinfo))
+            script = (setup_script + delimiter + wrapper).replace("/setup/", f"{setup}/")
+            script = script.replace("/guard/", f"{guard}/")
+
+            def initialize(error=None, **overrides):
+                result = subprocess.run(
+                    ["sh", "-ec", script], capture_output=True, text=True,
+                    env={**os.environ, **ENV, **overrides, "PATH": f"{root}:{os.environ['PATH']}"},
+                )
+                self.assertNotIn("unexpected-unmount", result.stderr)
+                if error:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+            initialize("unsafe or empty", CLOUD_BACKUP_DIR="../backup")
+            initialize("must differ", BACKUP_ALIAS="CloudDrive")
+            mount = setup / "CloudDrive"
+            record = f"101 100 0:42 / {mount} rw - fuse CloudFS rw\n"
+            mountinfo.write_text(record.replace("fuse CloudFS", "ext4 LocalFS"))
+            initialize("unexpected filesystem")
+            mountinfo.write_text(record * 2)
+            initialize("multiple mounts")
+            mountinfo.write_text("")
+
+            fallback = mount / "backup"
+            fallback.mkdir(parents=True)
+            marker = fallback / "data"
+            marker.write_text("keep")
+            initialize("local fallback")
+            self.assertEqual(marker.read_text(), "keep")
+            fallback.rename(root / "saved")
+            alias = setup / "backup"
+            alias.symlink_to("other")
+            initialize("unexpected target")
+            self.assertEqual(os.readlink(alias), "other")
+            alias.unlink()
+
+            initialize()
+            initialize()
+            self.assertEqual(os.readlink(alias), "CloudDrive/backup")
+            self.assertTrue(os.access(guard / "restic-guard", os.X_OK))
+            self.assertEqual((guard / "restic-guard").read_text(), GUARD + "\n")
+
     def test_mount_guard(self):
         # Use a synthetic mountinfo and temporary directories, never a real repository.
         with tempfile.TemporaryDirectory() as d:
