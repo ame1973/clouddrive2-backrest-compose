@@ -172,6 +172,25 @@ docker compose restart backrest
 
 若要測試所有服務的停止和重新啟動，請等候備份工作和待處理的雲端寫入全部完成。停止所有服務後，使用 `docker compose up -d` 或 Portainer 的堆疊控制項重新啟動。檢查初始化記錄、兩個應用程式的健康狀態、掛載傳播和快照存取情況，並嘗試還原少量資料。**切勿使用重要資料的唯一副本測試故障處理。**
 
+## 單一檔案還原演練
+
+從已知快照中選擇一個內容未變的小檔案。將下方的快照 ID、儲存庫 URI 和檔案路徑替換成實際值。請使用快照記錄的絕對路徑，可以在 Backrest 中執行 `restic ls` 查詢。在 Compose 目錄執行下列指令，並依提示輸入儲存庫密碼。
+
+```bash
+repo=/userdata/backup_destination/backup/restic-repository
+snapshot=abcd1234
+file=/userdata/source/example.txt
+
+target=$(docker compose exec -T backrest mktemp -d /tmp/restore.XXXXXXXX) &&
+  test -n "$target" &&
+  echo "$target" &&
+  docker compose exec backrest /guard/restic-guard -r "$repo" \
+    restore "$snapshot" --target "$target" --include "$file" &&
+  docker compose exec backrest sha256sum "$file" "$target$file"
+```
+
+比較兩行校驗值。兩者相同表示還原的檔案與目前的來源檔案一致。還原副本會保留在上方顯示的容器暫存目錄中，直到手動刪除或重建容器。為了方便災難復原，請在 NAS 以外的地方妥善保存儲存庫 URI、密碼和 Backrest 設定檔副本。
+
 ## 疑難排解
 
 ### `Transport endpoint is not connected`

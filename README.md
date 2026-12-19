@@ -172,6 +172,25 @@ docker compose restart backrest
 
 For a full stop/start test, wait until backup activity and pending cloud writes have finished. Stop the stack and start it with `docker compose up -d` (or the Portainer stack controls); check initializer logs, both health statuses, mount propagation, snapshot access and a small restore. **Do not test failure handling using the only copy of important data.**
 
+## Test a single-file restore
+
+Choose a small, unchanged file from a known snapshot. Replace the example snapshot ID, repository URI and file path below. Use the absolute path recorded in the snapshot, which you can look up with `restic ls` in Backrest. Run these commands from the Compose directory and enter the repository password when prompted.
+
+```bash
+repo=/userdata/backup_destination/backup/restic-repository
+snapshot=abcd1234
+file=/userdata/source/example.txt
+
+target=$(docker compose exec -T backrest mktemp -d /tmp/restore.XXXXXXXX) &&
+  test -n "$target" &&
+  echo "$target" &&
+  docker compose exec backrest /guard/restic-guard -r "$repo" \
+    restore "$snapshot" --target "$target" --include "$file" &&
+  docker compose exec backrest sha256sum "$file" "$target$file"
+```
+
+Compare the two checksums. A match verifies this file against the current source. The restored copy stays in the temporary directory printed above until you remove it or recreate the container. For disaster recovery, keep the repository URI, password and a copy of the Backrest configuration accessible outside the NAS.
+
 ## Troubleshooting
 
 ### `Transport endpoint is not connected`
