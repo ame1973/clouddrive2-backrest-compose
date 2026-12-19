@@ -31,7 +31,7 @@ services:
     command:
       - |
         fail() { echo "mount-init: $$*" >&2; exit 1; }
-        for cmd in awk grep timeout ls umount ln readlink chmod mv head mkdir cat; do
+        for cmd in awk timeout ls umount ln readlink chmod mv head mkdir cat; do
           command -v "$$cmd" >/dev/null || fail "missing command: $$cmd"
         done
         # These must be individual, unambiguous path components, not paths.
@@ -99,9 +99,9 @@ services:
           if ! awk -v p="$$mountpath" '
             $$5==p {
               n++
-              split($$6,m,",")
-              for(i=7;i<=NF-2;i++)
-                if($$i=="-" && $$(i+1)=="fuse" && $$(i+2)=="CloudFS" && m[1]=="rw") ok++
+              # Both the mount and the underlying filesystem must allow writes.
+              if ($$6 ~ /^rw(,|$$)/ && $$(NF-3)=="-" && $$(NF-2)=="fuse" &&
+                  $$(NF-1)=="CloudFS" && $$NF ~ /^rw(,|$$)/) ok++
             }
             END {exit !(n==1 && ok==1)}
           ' /proc/self/mountinfo; then
@@ -112,24 +112,25 @@ services:
             echo "restic-guard: unexpected backup alias" >&2
             return 1
           fi
-          case "$$REQUIRE_EXISTING_REPO" in
-            true)
-              # Existing repository mode: require a readable, nonempty Restic config.
-              if ! timeout "$$RESTIC_GUARD_TIMEOUT" sh -c 'test -s "$$1" && head -c 1 "$$1" >/dev/null' sh "$$aliaspath/$$RESTIC_REPO_DIR/config"; then
-                echo "restic-guard: existing repository config unreadable" >&2
-                return 1
-              fi
-              ;;
-            false)
-              # Bootstrap mode: permit initialization only after the cloud backup
-              # directory is present and accessible on the verified CloudFS mount.
-              if ! timeout "$$RESTIC_GUARD_TIMEOUT" sh -c 'test -d "$$1" && ls -ld "$$1" >/dev/null' sh "$$aliaspath/"; then
-                echo "restic-guard: cloud backup directory unavailable" >&2
-                return 1
-              fi
-              ;;
-            *) echo "restic-guard: invalid REQUIRE_EXISTING_REPO" >&2; return 1 ;;
-          esac
+          cloud="$$mountpath/$$CLOUD_BACKUP_DIR"
+          repo="$$cloud/$$RESTIC_REPO_DIR"
+          # Bound all cloud lookups, including checks for redirected paths.
+          timeout "$$RESTIC_GUARD_TIMEOUT" sh -c '
+            cloud="$$1"
+            repo="$$2"
+            if [ -L "$$cloud" ] || [ -L "$$repo" ] || [ -L "$$repo/config" ]; then
+              echo "restic-guard: unexpected symlink in repository path" >&2
+              exit 1
+            fi
+            case "$$REQUIRE_EXISTING_REPO" in
+              true) test -f "$$repo/config" && test -s "$$repo/config" && head -c 1 "$$repo/config" >/dev/null ;;
+              false) test -d "$$cloud" && ls -ld "$$cloud" >/dev/null ;;
+              *) echo "restic-guard: invalid REQUIRE_EXISTING_REPO" >&2; exit 1 ;;
+            esac
+          ' sh "$$cloud" "$$repo" || {
+            echo "restic-guard: cloud directory or repository check failed" >&2
+            return 1
+          }
         }
         case "$${1:-}" in
           version|--version|-V|help|--help|-h) exec /bin/restic "$$@" ;;
@@ -184,10 +185,20 @@ services:
         - CMD-SHELL
         - |
           p="/CloudNAS/$$CLOUD_MOUNT_NAME"
-          awk -v p="$$p" '$$5==p {n++; split($$6,m,","); for(i=7;i<=NF-2;i++) if($$i=="-" && $$(i+1)=="fuse" && $$(i+2)=="CloudFS" && m[1]=="rw") ok++} END {exit !(n==1 && ok==1)}' /proc/self/mountinfo &&
+          cloud="$$p/$$CLOUD_BACKUP_DIR"
+          repo="$$cloud/$$RESTIC_REPO_DIR"
+          awk -v p="$$p" '
+            $$5==p {
+              n++
+              if ($$6 ~ /^rw(,|$$)/ && $$(NF-3)=="-" && $$(NF-2)=="fuse" &&
+                  $$(NF-1)=="CloudFS" && $$NF ~ /^rw(,|$$)/) ok++
+            }
+            END {exit !(n==1 && ok==1)}
+          ' /proc/self/mountinfo &&
+          test ! -L "$$cloud" && test ! -L "$$repo" && test ! -L "$$repo/config" &&
           case "$$REQUIRE_EXISTING_REPO" in
-            true) test -s "$$p/$$CLOUD_BACKUP_DIR/$$RESTIC_REPO_DIR/config" && head -c 1 "$$p/$$CLOUD_BACKUP_DIR/$$RESTIC_REPO_DIR/config" >/dev/null ;;
-            false) test -d "$$p/$$CLOUD_BACKUP_DIR" && ls -ld "$$p/$$CLOUD_BACKUP_DIR" >/dev/null ;;
+            true) test -f "$$repo/config" && test -s "$$repo/config" && head -c 1 "$$repo/config" >/dev/null ;;
+            false) test -d "$$cloud" && ls -ld "$$cloud" >/dev/null ;;
             *) exit 1 ;;
           esac
       interval: 15s
