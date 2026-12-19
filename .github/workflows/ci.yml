@@ -1,0 +1,28 @@
+name: Compose checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate existing and new repository configurations
+        run: |
+          docker compose --env-file .env.example config --quiet
+          REQUIRE_EXISTING_REPO=false docker compose --env-file .env.example config --quiet
+      - name: Test initialization and mount checks
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install PyYAML
+          "$RUNNER_TEMP/venv/bin/python" test_config.py -v
